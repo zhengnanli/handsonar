@@ -192,8 +192,97 @@ def echoes(s, paths, speeds):
 
 A path of 1.4 m has a delay of 4.1 ms, and path speeds between -4 and 4 m/s have Doppler shifts over a range of 536 Hz.
 The product is 2.2. A regular pulse train cannot measure both without ambiguity when this product is larger than 1. The tones
-therefore have irregular spacing. A search minimized the highest sidelobe of their wideband ambiguity
-function (-8.7 dB, and -1.3 dB for a regular comb of tones 100 Hz apart).
+therefore have irregular spacing. The highest sidelobe of their wideband ambiguity function is -8.7 dB, and it is -1.3 dB
+for a regular comb of tones 100 Hz apart.
+
+**Optimization of the tones.** `tools/design_probe.py` minimizes the highest sidelobe with Adam from the library optax. The frequencies must be multiples of $\Delta f = 100$ Hz, because the waveform repeats after 10 ms. A gradient needs continuous frequencies, so the loss contains two terms for this grid:
+
+$$J = \frac{1}{\gamma} \ln \sum_i e^{\gamma R_i} + \lambda \left[\frac{1}{2K} \sum_{k=1}^{2K} \sin^2\left(\frac{\pi f_k}{\Delta f}\right) + \sum_{k=1}^{2K-1} \max\left(1 - \frac{f_{k+1} - f_k}{\Delta f}, 0\right)^2\right]$$
+
+where $R_i$ are the powers of all sidelobes relative to the main lobe, and $f_k$ are the tones of both speakers in ascending order. The first term is a smooth maximum, and its sharpness $\gamma$ grows from 20 to 500. The second term pulls the tones to the grid, and the third term keeps them at least $\Delta f$ apart. Their weight $\lambda$ grows from 0 to 0.2.
+
+1. For 400 steps, Adam changes the frequencies and the phases.
+2. The frequencies are rounded to the grid. For 200 steps, Adam changes only the phases.
+
+The result depends on the random start. The program therefore optimizes many starts and prints the best tones.
+
+![Optimization of the tones](docs/optimization-tones.png)
+
+*Optimization of 12 tones for each speaker from 64 random starts. Top left: highest sidelobe of the best start (blue) and of the next 15 starts (gray). Top right: tones of the best start. Bottom: output of the matched filters of the left speaker for its own echo with a path speed of 1 m/s, before and after the optimization. The highest sidelobe of the best start falls from -4.9 dB to -9.3 dB.*
+
+```sh
+pip install optax
+python -m tools.design_probe search 17000 12 64 0             # lowest tone in Hz, tones for each speaker, starts, seed
+```
+
+The program still uses the tones of an earlier search, which changed one tone at a time and reached -8.7 dB. All measurements on this page were made with them. The new tones have not been tested with a real hand.
+
+<details>
+<summary>Implementation: <code>response</code>, <code>sidelobes</code> and <code>optimize</code> in <code>tools/design_probe.py</code></summary>
+
+`response` computes the output of the matched filters of both speakers for the echoes of both speakers. In `loss`, `power` contains the $R_i$, `sharp` is $\gamma$, and `away` and `close` are the two terms for the grid.
+
+```python
+def response(tones, phases, amps, paths):
+    """Power (replica, echo, speed of the echo, speed of the replica, path difference), 1 for the matched replica.
+    tones: two arrays in Hz; phases: two arrays in rad; amps: two arrays."""
+    weights = [w / jnp.linalg.norm(w) for w in amps]
+    power = []
+    for a in range(2):                          # replica
+        steer = jnp.exp(2j * jnp.pi * jnp.outer(tones[a], paths) / C) * weights[a][:, None]
+        for b in range(2):                      # echo
+            echo = tones[b] * (1 - TRUE[:, None] / C)
+            look = tones[a] * (1 - SPEEDS[:, None] / C)
+            G = spectrum(look[None, :, :, None] - echo[:, None, None, :])       # speed of the echo, speed, tone, tone
+            G = (G * weights[b] * jnp.exp(1j * phases[b])).sum(-1) * jnp.exp(-1j * phases[a])
+            z = G @ steer
+            power.append(z.real**2 + z.imag**2)
+    return jnp.stack(power).reshape(2, 2, *power[0].shape)
+
+
+def sidelobes(tones, phases, amps, step):
+    """`response` without the main lobe. step: in path, m."""
+    paths = np.arange(-REACH, REACH, step)
+    main = (np.abs(SPEEDS[:, None] - TRUE[:, None, None]) < MAIN_SPEED) & (np.abs(paths) < MAIN_PATH)
+    return jnp.where(main & np.eye(2, dtype=bool)[:, :, None, None, None], 0, response(tones, phases, amps, paths))
+
+
+@partial(jax.jit, static_argnums=(1, 2))
+@partial(jax.vmap, in_axes=(0, None, None))
+def optimize(key, low, count):
+    """Minimize the highest sidelobe with Adam from a random start. Returns tones and phases (step, speaker, tone).
+
+    The loss is a smooth maximum of the sidelobes, which becomes sharper. The tones move freely at first, and two growing
+    terms pull them to different points of the grid. Then they stay on the grid, and only the phases change."""
+    first, second = jax.random.split(key)
+    start = jax.random.permutation(first, jnp.arange(low, HIGH + 1, GRID))[: 2 * count].reshape(2, count)
+    share = jnp.clip((start - low) / (HIGH - low), 0.01, 0.99)
+    values = {"tones": jnp.log(share / (1 - share)), "phases": jax.random.uniform(second, (2, count), maxval=2 * jnp.pi)}
+    adam = optax.adam(optax.cosine_decay_schedule(RATE, FREE + FIXED))
+
+    def probe(values, i):
+        tones = low + (HIGH - low) * jax.nn.sigmoid(values["tones"])            # always inside the band
+        return jnp.where(i < FREE, tones, jax.lax.stop_gradient(jnp.round(tones / GRID) * GRID)), values["phases"]
+
+    def loss(values, i):
+        tones, phases = probe(values, i)
+        sharp = SOFT + (SHARP - SOFT) * i / (FREE + FIXED)
+        power = sidelobes(tones, phases, jnp.ones((2, count)), 0.02 if low == 17000 else 0.01)  # a third to a half of the resolution
+        away = jnp.mean(jnp.sin(jnp.pi * tones / GRID) ** 2)                    # 0 on the grid
+        close = jnp.sum(jnp.maximum(1 - jnp.diff(jnp.sort(tones.ravel())) / GRID, 0) ** 2)      # 0 if the tones differ by GRID
+        return jax.nn.logsumexp(sharp * power) / sharp + PULL * jnp.minimum(i / FREE, 1) ** 2 * (away + close)
+
+    def step(carry, i):
+        values, state = carry
+        change, state = adam.update(jax.grad(loss)(values, i), state)
+        change["tones"] *= i < FREE             # the momentum of Adam would still move them
+        return (optax.apply_updates(values, change), state), probe(values, i)
+
+    (values, _), history = jax.lax.scan(step, (values, adam.init(values)), jnp.arange(FREE + FIXED))
+    return jax.tree.map(lambda past, last: jnp.concatenate([past, last[None]]), history, probe(values, FREE))
+```
+
+</details>
 
 ### Matched filters
 

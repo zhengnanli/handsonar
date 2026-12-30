@@ -56,7 +56,8 @@ class Probe(NamedTuple):
     amps: np.ndarray
 
 
-# Tones of the left and the right speaker in units of 100 Hz, and their phases in rad. Found by tools/design_probe.py.
+# Tones of the left and the right speaker in units of 100 Hz, and their phases in rad. Found by an earlier version of
+# tools/design_probe.py, which changed one tone at a time.
 TONES = (((170, 172, 174, 178, 179, 183, 190, 197, 200, 210, 212, 226),
           (171, 173, 181, 189, 192, 194, 203, 205, 207, 209, 213, 219)),
          ((2.91, 0.55, 1.05, 1.75, 2.14, 1.55, 0.89, 1.26, 1.60, 3.99, 0.38, 1.12),
