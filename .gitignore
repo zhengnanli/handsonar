@@ -1,0 +1,4 @@
+__pycache__/
+# Recordings, examples of gestures, and all other data
+recordings/
+*.npz
