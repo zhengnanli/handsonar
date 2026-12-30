@@ -132,6 +132,9 @@ The repository contains only code and pictures of results. All data that you rec
 4. A Bayes filter on a grid of path length and path speed tracks the hand.
 5. A motion ends when no hand is seen for 0.4 s. It gets the name of the most similar recorded examples, measured by dynamic time warping.
 
+Below the equations, *Implementation* opens the lines of the program that compute them. An equation without it is a model or an
+estimate that the program does not compute.
+
 ### Waveform
 
 ![Spectrogram of the tones](docs/spectrogram-tones.png)
@@ -142,11 +145,42 @@ Speaker $s$ sends $K$ tones without interruption
 
 $$x_s(t) = A \sum_{k=1}^{K} \cos\left(2\pi f_{s,k} t + \varphi_{s,k}\right)$$
 
+<details>
+<summary>Implementation: <code>waveforms</code> in <code>handsonar.py</code></summary>
+
+`PEAK` sets the amplitude $A$.
+
+```python
+def waveforms(probe):
+    """One period of each speaker's waveform, (speaker, sample)."""
+    n = np.arange(PERIOD)
+    x = np.stack([np.cos(2 * np.pi * np.outer(n, f) / FS + p) @ a for f, p, a in zip(*probe)])
+    return PEAK * x / np.abs(x).max(1, keepdims=True)
+```
+
+</details>
+
 The path from the speaker via the hand to the microphone has the length $L$ at the center $t_\mathrm{c}$ of the receiver's window, and it changes at the speed $v$. The echo is a delayed copy of the waveform. As a complex signal, the echo model is
 
 $$h_s(t; L, v) = \sum_{k=1}^{K} A_{s,k} \exp\left(j 2\pi f_{s,k} \left[t - \frac{L + v (t - t_\mathrm{c})}{c}\right] + j \varphi_{s,k}\right)$$
 
 where $t = 0$ is the start of a period of the waveform. The relative amplitudes $A_{s,k}$ are 1 for the tones.
+
+<details>
+<summary>Implementation: <code>Bank.__init__</code> in <code>handsonar.py</code></summary>
+
+The function computes the Fourier coefficients of the echo model, not its samples. The speed changes the frequency of a tone to `received`, and the path length only changes its phase. `t0` is $t_\mathrm{c}$, and `lobe` is the transform of the window (see the covariance matrix).
+
+```python
+def echoes(s, paths, speeds):
+    """Phases (path, tone) and spectra (speed, tone, bin). The echo is the sum of their products over the tones."""
+    received = tones[s] * (1 - speeds[:, None] / C)
+    shape = np.interp(np.abs(f_bins - received[:, :, None]), nu, lobe) * amps[s][:, None]
+    delay = np.exp(1j * (phases[s] + 2 * np.pi * tones[s] * (t0 - paths[:, None] / C)))
+    return delay, shape * np.exp(-2j * np.pi * f_bins * t0)
+```
+
+</details>
 
 | Symbol | Meaning | Value |
 |---|---|---|
@@ -167,6 +201,20 @@ The receiver takes the last $N$ samples of a microphone, multiplies them by a Ka
 
 $$y_b = \sum_{n=0}^{N-1} w[n] y[n] \exp\left(-j \frac{2\pi b n}{N}\right)$$
 
+<details>
+<summary>Implementation: <code>Bank.spectra</code> in <code>handsonar.py</code></summary>
+
+`taper` is the window $w[n]$, and `bins` are the bins $b$.
+
+```python
+def spectra(self, frames):
+    """Spectra of windows (count, sample, microphone) in the bins of the filters: (bin, count and microphone)."""
+    Y = jnp.fft.rfft(frames * self.taper, axis=1)[:, self.bins].astype(jnp.complex64)
+    return Y.transpose(1, 0, 2).reshape(len(self.bins), -1)
+```
+
+</details>
+
 The vector $\mathbf{y}$ contains the coefficients of all bins $b$ that the echo of a moving hand can reach. The vector $\mathbf{h}_s(L, v)$ contains the same coefficients of the echo model. The received vector is the sum of an echo with an unknown complex amplitude $a$ and a disturbance $\mathbf{n}$:
 
 $$\mathbf{y} = a \mathbf{h}_s(L, v) + \mathbf{n}$$
@@ -175,9 +223,46 @@ The disturbance has a complex Gaussian distribution with the covariance matrix $
 
 $$\hat{a} = \frac{\mathbf{h}_s^H \mathbf{C}^{-1} \mathbf{y}}{\mathbf{h}_s^H \mathbf{C}^{-1} \mathbf{h}_s}$$
 
+<details>
+<summary>Implementation: the amplitude in <code>tools/sonar_equation.py</code></summary>
+
+The tracker needs only $z_s$ below. The measurement of the sonar equation computes the amplitude: `filters[cell] @ spectrum(i)` is $\hat{a}$.
+
+```python
+filters, energy = (np.asarray(a) for a in bank.matrix(noise.density()))
+
+filters = (np.einsum("spk,svkb->spvb", bank.delay.conj(), filters) / energy[..., None]).reshape(-1, len(bank.bins))
+
+spectrum = lambda i: np.fft.rfft(y[(i + 1) * PERIOD - bank.window:(i + 1) * PERIOD] * taper, axis=0)[bank.bins]
+
+level = np.mean(np.abs(filters[cell] @ spectrum(i)) ** 2)
+```
+
+</details>
+
 The log-likelihood with this amplitude, minus the log-likelihood without an echo, is
 
 $$z_s(L, v) = \frac{\left|\mathbf{h}_s^H \mathbf{C}^{-1} \mathbf{y}\right|^2}{\mathbf{h}_s^H \mathbf{C}^{-1} \mathbf{h}_s}$$
+
+<details>
+<summary>Implementation: <code>Bank._matrix</code> and <code>Bank.images</code> in <code>handsonar.py</code></summary>
+
+`cover` is $\mathbf{C}$. The path length only changes the phases `delay` of the tones, so the filters run once for each tone and speed. The sums over the tones then give the outputs for all path lengths. `energy` is the denominator.
+
+```python
+tone = self.tone.reshape(-1, len(self.bins))
+filters = cho_solve(cho_factor(cover, lower=True), tone.T).conj().T.reshape(self.tone.shape)            # tone* times the inverse
+products = filters @ self.tone.transpose(0, 1, 3, 2)                    # speaker, speed, tone, tone
+energy = jnp.einsum("spk,svkl,spl->spv", self.delay.conj(), products, self.delay).real
+
+filters, energy = matrix
+x = (filters.reshape(-1, len(self.bins)) @ self.spectra(frames)).reshape(*filters.shape[:3], -1)
+z = jnp.einsum("spk,svkn->spvn", jnp.asarray(self.delay.conj(), jnp.complex64), x)
+power = (z.real**2 + z.imag**2).reshape(*self.shape, len(frames), 2).mean(4) / energy[..., None]
+return jnp.moveaxis(power, 3, 0)
+```
+
+</details>
 
 Without an echo, $z_s$ has an exponential distribution with mean 1. The scale of the noise in $\mathbf{C}$ is relative, so the tracker estimates the mean from the median of $z_s$ over all path lengths and speeds. The program computes $z_s$ for 110 path lengths and 41 path speeds in each step of 10 ms. The mean over the two microphones goes to the tracker.
 
@@ -191,13 +276,59 @@ The disturbance has three parts, the noise, the static echoes, and the slow echo
 
 $$\mathbf{C} = \mathbf{C}_\mathrm{noise} + \mathbf{C}_\mathrm{static} + \mathbf{C}_\mathrm{slow}$$
 
+<details>
+<summary>Implementation: <code>Bank._matrix</code> in <code>handsonar.py</code></summary>
+
+The first term is $\mathbf{C}_\mathrm{noise}$, and `clutter` is the sum of the other two.
+
+```python
+cover = self.turn * ((self.lines.T * density) @ self.lines) + self.clutter
+```
+
+</details>
+
 **The noise is measured.** The program computes spectra of $N_0$ samples of the microphone signals, with the frequencies $\nu_i$. The density $S(\nu_i)$ is the median of the spectra of the last 8 s, so a short gesture does not change it. Within 25 Hz of a tone, the density is interpolated from the neighboring bins, because the direct sound is stronger than the noise there. The program divides the density by its median over frequency and computes new filters each 2 s. A noise component at the frequency $\nu$ appears in bin $b$ with the weight $W(f_b - \nu)$, where
 
 $$W(\nu) = \sum_{n=0}^{N-1} w[n] \exp\left(-j \frac{2\pi \nu n}{f_\mathrm{s}}\right)$$
 
-is the transform of the window and $f_\mathrm{s}$ is the sampling rate. Noise at different frequencies is uncorrelated, so the elements of the first matrix are
+is the transform of the window and $f_\mathrm{s}$ is the sampling rate.
+
+<details>
+<summary>Implementation: <code>Bank.__init__</code> in <code>handsonar.py</code></summary>
+
+$W(\nu)$ is `lobe` times $\exp(-j 2\pi \nu t_0)$ with `t0` as $t_0$. The program interpolates `lobe` between frequencies 2 Hz apart.
+
+```python
+t0 = (self.window - 1) / 2 / FS
+
+taper = np.kaiser(self.window, 5.0)
+
+nu = np.arange(0, FS / 2 + 1, 2.0)                      # transform of the taper, which is real and even
+lobe = (np.fft.rfft(taper, FS // 2) * np.exp(2j * np.pi * nu * t0)).real
+```
+
+</details>
+
+Noise at different frequencies is uncorrelated, so the elements of the first matrix are
 
 $$\left[\mathbf{C}_\mathrm{noise}\right]_{b b'} = \frac{1}{N_0} \sum_i S(\nu_i) W(f_b - \nu_i) W^{\ast}(f_{b'} - \nu_i)$$
+
+<details>
+<summary>Implementation: <code>Bank.__init__</code> and <code>Bank._matrix</code> in <code>handsonar.py</code></summary>
+
+`density` is $S(\nu_i)$, and `lines` contains the weights $W$ without their phases, which are in `turn`. The sum uses the frequencies between 16 and 23.9 kHz.
+
+```python
+turn = np.exp(-2j * np.pi * f_bins * t0)
+
+self.lines = np.interp(np.abs(f_bins - Noise.FREQ[Noise.used(tones)][:, None]), nu, lobe) * np.sqrt(FS / Noise.SIZE / FS)
+
+self.turn = turn[:, None] * turn.conj()
+
+cover = self.turn * ((self.lines.T * density) @ self.lines) + self.clutter
+```
+
+</details>
 
 **The echoes are modeled.** Static echoes can come from all path lengths. The model has uncorrelated echoes with the same mean power for all $N_\mathrm{s}$ speakers and at $P$ path lengths $L_p$, which are uniformly spaced over one period of the waveform:
 
@@ -206,6 +337,23 @@ $$\mathbf{C}_\mathrm{static} = \frac{\beta_0}{P} \sum_{s=1}^{N_\mathrm{s}} \sum_
 The slow echoes also have $Q$ path speeds $v_q$, which are uniformly spaced between $-v_\mathrm{slow}$ and $v_\mathrm{slow}$:
 
 $$\mathbf{C}_\mathrm{slow} = \frac{\beta_1}{P Q} \sum_{s=1}^{N_\mathrm{s}} \sum_{p=1}^{P} \sum_{q=1}^{Q} \mathbf{h}_s(L_p, v_q) \mathbf{h}_s^H(L_p, v_q)$$
+
+<details>
+<summary>Implementation of both equations: <code>Bank.__init__</code> in <code>handsonar.py</code></summary>
+
+The inner loop runs once for the static echoes and once for the slow echoes. `everywhere` contains the path lengths $L_p$, and `power` scales the echoes.
+
+```python
+everywhere = np.arange(0, C * PERIOD / FS, 0.03 * 6000 / (23000 - low_edge(tones)))         # about half the path resolution
+self.clutter = np.zeros_like(self.turn)
+for s in range(2):
+    for q, level in ((np.zeros(1), clutter_db), (np.linspace(-slow, slow, 7), slow_db)):
+        r = np.einsum("pk,vkb->pvb", *echoes(s, everywhere, q)).reshape(-1, len(self.bins))
+        power = np.mean(np.sum(np.abs(r) ** 2, 1)) / np.sum(taper**2)
+        self.clutter += 10 ** (level / 10) / power * (r.T @ r.conj()) / len(r)
+```
+
+</details>
 
 In both equations, the vectors $\mathbf{h}_s$ are scaled so that their mean energy is equal to the power of white noise with $S = 1$ in one bin. The levels $\beta_0$ and $\beta_1$ relative to the noise are chosen and not measured. The filters therefore have almost no output for path speeds near 0.
 
@@ -237,6 +385,43 @@ $$D(r, \theta) = \frac{1}{N_\mathrm{s}} \sum_{s=1}^{N_\mathrm{s}} 10 \log_{10} \
 
 where $z_s$ is the mean over the two microphones. The range starts at the center of the speakers and the microphones. The height of the hand is assumed to be 15 cm.
 
+<details>
+<summary>Implementation: <code>Tracker.filter</code>, <code>Display._paint</code> and the functions of the polar plot in <code>handsonar.py</code></summary>
+
+The first line takes the maximum over the speeds, and the second line computes the level in dB. `path_lengths` is $L_s(r, \theta)$, and `polar_level` is the mean over the speakers.
+
+```python
+return (fast, slow, noise, age + 1), (*rows, images[0].max(2) * jnp.exp(-noise[0]))
+
+level = 10 * np.log10(np.array([p for p, _ in steps], np.float32) + 1e-9)
+
+def path_lengths(position):
+    """Path from each speaker via the hand to the microphones (mean of the two), (time, 2)."""
+    back = np.mean([np.linalg.norm(position - q, axis=1) for q in MICS], 0)
+    return np.stack([np.linalg.norm(position - q, axis=1) + back for q in SPEAKERS], 1)
+
+
+def polar_cells(r, b):
+    """Path cells (speaker, position) for ranges in m and bearings in rad, 0 towards the user and positive to the right."""
+    r, b = np.ravel(r), np.ravel(b)
+    paths = path_lengths(np.stack([CENTER[0] + r * np.sin(b), CENTER[1] + r * np.cos(b), np.full(r.shape, HEIGHT)], 1))
+    return split((paths.T - PATHS[0]) / PATH_STEP)
+
+def between(level, cells):
+    """Linear interpolation of the echo level (..., path) at the cells from `split`."""
+    i, part = cells
+    lower = level[..., i]
+    return lower + part * (level[..., i + 1] - lower)
+
+
+def polar_level(level, cells, speakers=(0, 1)):
+    """Mean of the speakers at the positions of polar_cells, for the echo level in dB (speaker, path)."""
+    i, part = cells
+    return sum(between(level[s], (i[s], part[s])) for s in speakers) / len(speakers)
+```
+
+</details>
+
 The bearing comes from the difference between the two path lengths. It is less accurate than the range. At a range of 15 cm, the difference changes by the resolution of 5.7 cm when the hand moves from 0° to 19°.
 
 `live` and `replay --show` draw the polar plot below the images of the two speakers. All images show the levels within 3 dB of the strongest echo, and the track is orange. In the polar plot, the numbers on the left show the range, and the numbers below the outer arc show the bearing, which is positive to the right. The strongest echo is orange, and older echoes fade within 0.3 s. The strongest echo has a position only while both speakers have an echo of 20 dB above the noise. When only one speaker has such an echo, the plot shows an arc of all positions with its path length, without the orange circle. The part of an arc beyond a range of 40 cm is not drawn. The plot beside the polar plot shows the trajectory of the hand in the last 2 s, also from above. Older parts are lighter, and the orange dot is the hand. A position needs the echoes of both speakers, and its two path lengths must fit a place within 40 cm at the assumed height. The line connects two positions only if they are less than 5 cm and at most 30 ms apart, because larger jumps come from wrong echoes. The line is not smoothed. A still hand does not appear, because the filters remove the echoes of objects that do not move. In a terminal with the graphics protocol of kitty, for example Ghostty, the program draws images. In other terminals, it draws with colored characters. The window needs at least 31 lines and 70 columns for the polar plot, and 49 lines to show the images above it in full height. The trajectory needs about 110 columns.
@@ -252,6 +437,26 @@ The signal-to-noise ratio (SNR) at the output of the matched filter is
 $$\mathrm{SNR} = SL + TS - 40 \log_{10} r - NL - 10 \log_{10} B + 10 \log_{10} K$$
 
 where $SL$ is the source level of one tone, $TS$ is the target strength of the hand, $r$ is half of the path length in metres, $NL$ is the noise density, and $B$ is the bandwidth of the window. The speakers and the microphones are not calibrated. The levels are therefore relative to digital full scale (dBFS), and $TS$ includes the gains of the speaker and the microphone.
+
+<details>
+<summary>Implementation: the terms in <code>tools/sonar_equation.py</code></summary>
+
+`source` is $SL$, `density` is $NL$, and `loss` is the measured $TS - 40 \log_{10} r$. The SNR is `one + count`.
+
+```python
+source = db(np.mean(sent**2) / 2)
+
+density = db(power[between].mean() * 2 / (FS * (w**2).sum()))
+
+bandwidth = db(FS * (taper**2).sum() / taper.sum() ** 2)
+
+count = db(tones.shape[1])
+
+level = source + np.median(loss[q])
+one = level - density - bandwidth
+```
+
+</details>
 
 Measured in a real recording (`tools/sonar_equation.py`):
 
@@ -284,6 +489,21 @@ $$x(t) = A g(t) \cos\left(2\pi \left[f_0 t + \frac{\alpha t^2}{2}\right]\right),
 
 where $T$ is the length of the sweep, $\alpha$ is the sweep rate and $g(t)$ is the envelope. The left speaker sweeps up from 17 to 23 kHz and the right speaker sweeps down. All waveforms have the same peak level.
 
+<details>
+<summary>Implementation: <code>sweeps</code> in <code>handsonar.py</code></summary>
+
+`x` is the complex form of one period for $A = 1$. `start` and `end` are $f_0$ and $f_1$, and `length` is $T$.
+
+```python
+period, size = SWEEP / FS, 4800
+t = np.arange(size) * period / size
+fade = np.clip(np.minimum(t, length - t) / (edge * length), 0, 1) if edge else t < length
+
+x = np.sin(np.pi / 2 * fade) ** 2 * np.exp(2j * np.pi * (start * t + (end - start) / length * t**2 / 2))
+```
+
+</details>
+
 | Waveform | $T$ | $\alpha$ | $g(t)$ |
 |---|---|---|---|
 | Chirp | 2.5 ms, then a pause of 2.5 ms | 2.4 kHz/ms | 1, with raised-cosine edges of 0.25 ms |
@@ -293,9 +513,36 @@ where $T$ is the length of the sweep, $\alpha$ is the sweep rate and $g(t)$ is t
 
 $$x(t) = \sum_k A_k \cos\left(2\pi f_k t + \varphi_k\right)$$
 
+<details>
+<summary>Implementation: <code>waveforms</code> in <code>handsonar.py</code></summary>
+
+The function is the same as for the tones, and `a` contains the amplitudes $A_k$.
+
+```python
+x = np.stack([np.cos(2 * np.pi * np.outer(n, f) / FS + p) @ a for f, p, a in zip(*probe)])
+```
+
+</details>
+
 The amplitudes and phases are the Fourier coefficients of one period:
 
 $$A_k e^{j\varphi_k} = \frac{A}{T_\mathrm{r}} \int_0^{T_\mathrm{r}} g(t) \exp\left(j 2\pi \left[f_0 t + \frac{\alpha t^2}{2} - f_k t\right]\right) dt$$
+
+<details>
+<summary>Implementation: <code>sweeps</code> in <code>handsonar.py</code></summary>
+
+A sum over 4800 samples of a period replaces the integral. The amplitudes are relative to the largest one.
+
+```python
+tones = np.arange(band[0], band[1] + 1, 1 / period)
+
+lines.append(np.fft.fft(x)[np.round(tones * period).astype(int)] / size)
+
+lines = np.array(lines)
+return Probe(np.stack([tones, tones]), np.angle(lines), np.abs(lines) / np.abs(lines).max())
+```
+
+</details>
 
 The program uses the 31 tones between 17 and 23 kHz. With the amplitudes $A_k$ in the echo model, the matched filters above also work for the chirp and for FMCW. They compress each sweep and add the eight sweeps of a window coherently.
 
@@ -319,15 +566,67 @@ The difference is 3.4 m/s at the center frequency $f_\mathrm{c} = 20$ kHz. A han
 
 $$d_m(t) = y(m T_\mathrm{r} + t) - y((m - 1) T_\mathrm{r} + t)$$
 
+<details>
+<summary>Implementation: <code>MixingBank.__init__</code> in <code>handsonar.py</code></summary>
+
+The program writes the receiver as linear filters `q`. It takes the difference of the filters instead of the samples, which gives the same output.
+
+```python
+q = q - np.roll(q, -SWEEP, 1)
+```
+
+</details>
+
 Mixing with the sent sweep turns the delay $L/c$ into a constant beat frequency
 
 $$f_\mathrm{b} = \frac{\alpha L}{c} + \frac{f_\mathrm{c} v}{c}$$
+
+<details>
+<summary>Implementation: <code>MixingBank.__init__</code> in <code>handsonar.py</code></summary>
+
+The beat frequency is `slope * path / C + doppler`.
+
+```python
+doppler = np.mean(BAND) * speeds[:, None] / C
+
+slope = (end - start) / (SWEEP / FS)
+
+q = sent * np.exp(-2j * np.pi * ((slope * path / C + doppler) * t + doppler * sweep * SWEEP / FS))
+```
+
+</details>
 
 An echo with $L = 0.5$ m and $v = 0$ has a beat frequency of 1.7 kHz. A Fourier transform within each sweep and a second one across the sweeps give the output
 
 $$z(L, v) = \left|\sum_{m=1}^{M-1} e^{j 2\pi f_\mathrm{c} v m T_\mathrm{r} / c} \int_0^{T_\mathrm{r}} u(t) d_m(t) e^{-j 2\pi (f_0 t + \alpha t^2 / 2)} e^{j 2\pi f_\mathrm{b} t} dt\right|^2$$
 
 where $M = 8$ is the number of sweeps in a window, and $u(t) = \sin^2(\pi t / T_\mathrm{r})$ reduces the sidelobes in path length. The program divides $z(L, v)$ by the energy of the filter. The receiver does not use the covariance matrix $\mathbf{C}$, so it does not reduce slow echoes or other ultrasound.
+
+<details>
+<summary>Implementation: <code>MixingBank</code> in <code>handsonar.py</code></summary>
+
+`sent` contains the sent sweep and $u(t)$. Each filter is divided by the square root of its energy. The program computes the sum over the samples in the frequency domain.
+
+```python
+sweep, t = n // SWEEP, n % SWEEP / FS
+doppler = np.mean(BAND) * speeds[:, None] / C
+filters = []
+for start, end in (BAND, BAND[::-1]):
+    slope = (end - start) / (SWEEP / FS)
+    sent = np.exp(2j * np.pi * (start * t + slope * t**2 / 2)) * np.sin(np.pi * t * FS / SWEEP) ** 2 * (sweep > 0)
+    for path in PATHS:
+        q = sent * np.exp(-2j * np.pi * ((slope * path / C + doppler) * t + doppler * sweep * SWEEP / FS))
+        before = (np.abs(q) ** 2).sum(1)
+        q = q - np.roll(q, -SWEEP, 1)
+        filters.append(q / np.sqrt(np.maximum((np.abs(q) ** 2).sum(1), before / 4))[:, None])
+
+self.filters = jnp.asarray(np.fft.fft(np.concatenate(filters), axis=1)[:, self.bins].conj() / self.window, jnp.complex64)
+
+z = matrix @ self.spectra(frames)
+return (z.real**2 + z.imag**2).reshape(-1, len(frames), 2).mean(2).T.reshape(-1, *self.shape)
+```
+
+</details>
 
 **Comparison.** In a recording that changes the waveform from cue to cue, each waveform has 15 gestures:
 
